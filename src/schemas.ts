@@ -16,9 +16,16 @@ export type Message<Payload = unknown> = {
   payload: Payload;
 };
 
+export type ErrorHandler = (error: unknown, message: Message) => void;
+
+function logHandlerFailure(error: unknown, message: Message): void {
+  console.error(`[single-queue] handler failed for ${message.key}/${message.id}`, error);
+}
+
 export const optionsSchema = z.object({
   deduplicationWindowMs: z.number().int().positive().default(FIVE_MINUTES_IN_MS),
   getCurrentTime: z.custom<() => number>(isFunction).default(() => Date.now),
+  onError: z.custom<ErrorHandler>(isFunction).default(() => logHandlerFailure),
 });
 
 export type QueueOptions = z.input<typeof optionsSchema>;

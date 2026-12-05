@@ -18,7 +18,7 @@ export function createSingleQueue<Payload = unknown>(
   handleMessage: MessageHandler<Payload>,
   options: QueueOptions = {},
 ): SingleQueue<Payload> {
-  const { deduplicationWindowMs, getCurrentTime } = optionsSchema.parse(options);
+  const { deduplicationWindowMs, getCurrentTime, onError } = optionsSchema.parse(options);
   const expirationTimeByDeduplicationKey = new Map<string, number>();
   const lastTaskByKey = new Map<string, Promise<void>>();
 
@@ -31,27 +31,47 @@ export function createSingleQueue<Payload = unknown>(
     return true;
   }
 
+  function forgetDeduplicationKey(deduplicationKey: string): void {
+    expirationTimeByDeduplicationKey.delete(deduplicationKey);
+  }
+
+  async function handleAndAllowRetryOnFailure(
+    message: Message<Payload>,
+    deduplicationKey: string,
+  ): Promise<void> {
+    try {
+      await handleMessage(message);
+    } catch (error) {
+      forgetDeduplicationKey(deduplicationKey);
+      onError(error, message);
+    }
+  }
+
   function forgetKeyWhenItsLastTaskSettles(key: string, task: Promise<void>): void {
     void task.then(() => {
       if (lastTaskByKey.get(key) === task) lastTaskByKey.delete(key);
     });
   }
 
-  function chainAfterPreviousTaskOfSameKey(message: Message<Payload>): void {
+  function chainAfterPreviousTaskOfSameKey(
+    message: Message<Payload>,
+    deduplicationKey: string,
+  ): void {
     const previousTask = lastTaskByKey.get(message.key) ?? Promise.resolve();
-    const task = previousTask.then(() => handleMessage(message));
+    const task = previousTask.then(() => handleAndAllowRetryOnFailure(message, deduplicationKey));
     lastTaskByKey.set(message.key, task);
     forgetKeyWhenItsLastTaskSettles(message.key, task);
   }
 
   function enqueue(message: Message<Payload>): EnqueueResult {
     messageSchema.parse(message);
+    const deduplicationKey = buildDeduplicationKey(message);
 
-    if (!markIfUnseen(buildDeduplicationKey(message))) {
+    if (!markIfUnseen(deduplicationKey)) {
       return { status: 'duplicate' };
     }
 
-    chainAfterPreviousTaskOfSameKey(message);
+    chainAfterPreviousTaskOfSameKey(message, deduplicationKey);
     return { status: 'enqueued' };
   }
 
