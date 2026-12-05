@@ -1,4 +1,4 @@
-import { messageSchema, type Message } from './schemas';
+import { messageSchema, optionsSchema, type Message, type QueueOptions } from './schemas';
 
 export type MessageHandler<Payload> = (message: Message<Payload>) => Promise<void> | void;
 
@@ -16,9 +16,20 @@ function buildDeduplicationKey(message: Message): string {
 
 export function createSingleQueue<Payload = unknown>(
   handleMessage: MessageHandler<Payload>,
+  options: QueueOptions = {},
 ): SingleQueue<Payload> {
-  const seenDeduplicationKeys = new Set<string>();
+  const { deduplicationWindowMs, getCurrentTime } = optionsSchema.parse(options);
+  const expirationTimeByDeduplicationKey = new Map<string, number>();
   const lastTaskByKey = new Map<string, Promise<void>>();
+
+  function markIfUnseen(deduplicationKey: string): boolean {
+    const currentTime = getCurrentTime();
+    const expirationTime = expirationTimeByDeduplicationKey.get(deduplicationKey);
+    if (expirationTime !== undefined && expirationTime > currentTime) return false;
+
+    expirationTimeByDeduplicationKey.set(deduplicationKey, currentTime + deduplicationWindowMs);
+    return true;
+  }
 
   function forgetKeyWhenItsLastTaskSettles(key: string, task: Promise<void>): void {
     void task.then(() => {
@@ -35,12 +46,10 @@ export function createSingleQueue<Payload = unknown>(
 
   function enqueue(message: Message<Payload>): EnqueueResult {
     messageSchema.parse(message);
-    const deduplicationKey = buildDeduplicationKey(message);
 
-    if (seenDeduplicationKeys.has(deduplicationKey)) {
+    if (!markIfUnseen(buildDeduplicationKey(message))) {
       return { status: 'duplicate' };
     }
-    seenDeduplicationKeys.add(deduplicationKey);
 
     chainAfterPreviousTaskOfSameKey(message);
     return { status: 'enqueued' };
