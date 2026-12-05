@@ -1,3 +1,4 @@
+import { DeduplicationStore } from './deduplication-store';
 import { messageSchema, optionsSchema, type Message, type QueueOptions } from './schemas';
 
 export type MessageHandler<Payload> = (message: Message<Payload>) => Promise<void> | void;
@@ -19,21 +20,8 @@ export function createSingleQueue<Payload = unknown>(
   options: QueueOptions = {},
 ): SingleQueue<Payload> {
   const { deduplicationWindowMs, getCurrentTime, onError } = optionsSchema.parse(options);
-  const expirationTimeByDeduplicationKey = new Map<string, number>();
+  const seenMessages = new DeduplicationStore(deduplicationWindowMs, getCurrentTime);
   const lastTaskByKey = new Map<string, Promise<void>>();
-
-  function markIfUnseen(deduplicationKey: string): boolean {
-    const currentTime = getCurrentTime();
-    const expirationTime = expirationTimeByDeduplicationKey.get(deduplicationKey);
-    if (expirationTime !== undefined && expirationTime > currentTime) return false;
-
-    expirationTimeByDeduplicationKey.set(deduplicationKey, currentTime + deduplicationWindowMs);
-    return true;
-  }
-
-  function forgetDeduplicationKey(deduplicationKey: string): void {
-    expirationTimeByDeduplicationKey.delete(deduplicationKey);
-  }
 
   async function handleAndAllowRetryOnFailure(
     message: Message<Payload>,
@@ -42,7 +30,7 @@ export function createSingleQueue<Payload = unknown>(
     try {
       await handleMessage(message);
     } catch (error) {
-      forgetDeduplicationKey(deduplicationKey);
+      seenMessages.forget(deduplicationKey);
       onError(error, message);
     }
   }
@@ -67,7 +55,7 @@ export function createSingleQueue<Payload = unknown>(
     messageSchema.parse(message);
     const deduplicationKey = buildDeduplicationKey(message);
 
-    if (!markIfUnseen(deduplicationKey)) {
+    if (!seenMessages.markIfUnseen(deduplicationKey)) {
       return { status: 'duplicate' };
     }
 
